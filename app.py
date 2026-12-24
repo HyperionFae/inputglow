@@ -13,7 +13,7 @@ import json
 import os
 import sys
 import threading
-import time
+import urllib.request
 import webbrowser
 from pathlib import Path
 
@@ -31,10 +31,12 @@ DEFAULTS = {
     "sensitivity": 0.25,     # laser movement per mouse count
     "fade": True,
     "fadeSeconds": 3,
+    "hideKey": "F8",         # privacy hotkey
 }
 
-# Only these keys are ever sent to the overlay (the left 30% of the keyboard).
-# Everything else you type is ignored, so passwords and chat never leave the app.
+# Only these keys are ever sent to the overlay (the left side of the keyboard).
+# Everything else you type is ignored. These keys DO show on stream, also when you
+# type a password or chat, so press the hide key first.
 VK_NAMES = {
     0x1B: "esc", 0x09: "tab", 0x14: "caps", 0x20: "space",
     0x10: "shift", 0xA0: "shift", 0xA1: "shift",
@@ -43,7 +45,9 @@ VK_NAMES = {
 }
 for _c in "12345QWERTASDFGZXCVB":
     VK_NAMES[ord(_c)] = _c.lower()
-VK_F8 = 0x77  # privacy hotkey
+# Keys you can pick as the privacy hotkey
+HIDE_KEYS = {f"F{n}": 0x6F + n for n in range(1, 13)}
+HIDE_KEYS.update({"Pause": 0x13, "Scroll Lock": 0x91, "Insert": 0x2D, "Home": 0x24, "End": 0x23})
 
 
 def resource_dir() -> Path:
@@ -63,15 +67,22 @@ def load_settings() -> dict:
     s = dict(DEFAULTS)
     try:
         saved = json.loads(settings_file().read_text(encoding="utf-8"))
-        s.update({k: v for k, v in saved.items() if k in DEFAULTS})
     except (OSError, ValueError):
-        pass
+        return s
+    if isinstance(saved, dict):
+        for k, v in saved.items():
+            clean = validate_setting(k, v)
+            if clean is not None:
+                s[k] = clean
     return s
 
 
 def save_settings(s: dict) -> None:
+    path = settings_file()
+    tmp = path.with_suffix(".tmp")
     try:
-        settings_file().write_text(json.dumps(s, indent=2), encoding="utf-8")
+        tmp.write_text(json.dumps(s, indent=2), encoding="utf-8")
+        os.replace(tmp, path)  # swap in one step, so a crash can't leave half a file
     except OSError as e:
         print(f"Could not save settings: {e}")
 
@@ -83,11 +94,14 @@ class Hub:
         self.clients: set[web.WebSocketResponse] = set()
         self.settings = load_settings()
         self.hidden = False
+        self.reader = "starting"  # starting | ok | failed | unsupported
         self.loop: asyncio.AbstractEventLoop | None = None
         self.queue: asyncio.Queue | None = None
         self._lock = threading.Lock()
         self._dx = 0
         self._dy = 0
+        self._wheel = 0
+        self._save_timer: asyncio.TimerHandle | None = None
 
     # Called from reader threads -------------------------------------------
     def emit(self, msg: dict) -> None:
@@ -99,14 +113,28 @@ class Hub:
             self._dx += dx
             self._dy += dy
 
+    def add_wheel(self, delta: int) -> None:
+        with self._lock:
+            self._wheel += delta
+
+    def set_reader(self, state: str) -> None:
+        self.reader = state
+        self.emit({"t": "reader", "v": state})
+
     def toggle_hidden(self) -> None:
         self.hidden = not self.hidden
         with self._lock:
-            self._dx = self._dy = 0
-        print("Overlay hidden (F8 to show)" if self.hidden else "Overlay showing")
+            self._dx = self._dy = self._wheel = 0
+        print(f"Overlay hidden ({self.settings['hideKey']} to show)" if self.hidden else "Overlay showing")
         self.emit({"t": "hidden", "v": self.hidden})
 
     # Async side -------------------------------------------------------------
+    def save_soon(self) -> None:
+        """Dragging a slider changes a setting many times a second, so save once it settles."""
+        if self._save_timer:
+            self._save_timer.cancel()
+        self._save_timer = asyncio.get_running_loop().call_later(0.3, save_settings, self.settings)
+
     async def send_all(self, msg: dict) -> None:
         data = json.dumps(msg)
         for ws in list(self.clients):
@@ -125,28 +153,95 @@ class Hub:
         while True:
             await asyncio.sleep(1 / 60)
             with self._lock:
-                dx, dy = self._dx, self._dy
-                self._dx = self._dy = 0
-            if (dx or dy) and not self.hidden:
+                dx, dy, wheel = self._dx, self._dy, self._wheel
+                self._dx = self._dy = self._wheel = 0
+            if self.hidden:
+                continue
+            if dx or dy:
                 await self.send_all({"t": "move", "dx": dx, "dy": dy})
+            if wheel:
+                await self.send_all({"t": "wheel", "v": 1 if wheel > 0 else -1})
+
+
+class InputState:
+    """Turns raw key and mouse events into overlay messages. No Windows calls, so it can be tested anywhere."""
+
+    MOUSE_BUTTONS = {0x0001: ("ml", True), 0x0002: ("ml", False),
+                     0x0004: ("mr", True), 0x0008: ("mr", False),
+                     0x0010: ("mm", True), 0x0020: ("mm", False),
+                     0x0040: ("x1", True), 0x0080: ("x1", False),
+                     0x0100: ("x2", True), 0x0200: ("x2", False)}
+    WHEEL = 0x0400
+
+    def __init__(self, hub: Hub):
+        self.hub = hub
+        self.held: set[str] = set()       # overlay keys and mouse buttons that are down now
+        self.hide_held: int | None = None  # the hide key, while it is down
+
+    def key(self, vk: int, down: bool) -> None:
+        if vk == HIDE_KEYS[self.hub.settings["hideKey"]]:
+            if down and self.hide_held != vk:
+                self.hide_held = vk
+                self.hub.toggle_hidden()
+            elif not down:
+                self.hide_held = None
+            return
+        name = VK_NAMES.get(vk)
+        if not name:
+            return  # not shown on the overlay, so it is never sent
+        if down and name in self.held:
+            return  # Windows repeats held keys, only send the first press
+        self._change("key", "k", name, down)
+
+    def mouse(self, flags: int, wheel: int = 0) -> None:
+        for bit, (button, down) in self.MOUSE_BUTTONS.items():
+            if flags & bit:
+                self._change("mouse", "b", button, down)
+        if flags & self.WHEEL and wheel:
+            self.hub.add_wheel(wheel)
+
+    def release_all(self) -> None:
+        """The release of a key never arrives if Windows switches screens first (Ctrl+Alt+Del, lock, admin prompt)."""
+        self.hide_held = None
+        for name in list(self.held):
+            is_button = name in ("ml", "mr", "mm", "x1", "x2")
+            self._change("mouse" if is_button else "key", "b" if is_button else "k", name, False)
+
+    def _change(self, kind: str, field: str, name: str, down: bool) -> None:
+        if down:
+            self.held.add(name)
+        else:
+            self.held.discard(name)
+        if not self.hub.hidden:
+            self.hub.emit({"t": kind, field: name, "d": down})
 
 
 # ---------------------------------------------------------------------------
 # Keyboard and mouse: Windows Raw Input
 # ---------------------------------------------------------------------------
 def raw_input_thread(hub: Hub) -> None:
+    try:
+        read_raw_input(hub)
+    except Exception as e:  # whatever goes wrong, say so on the settings page
+        print(f"The input reader stopped: {e}")
+    hub.set_reader("failed")
+
+
+def read_raw_input(hub: Hub) -> None:
+    """Runs until the app closes. Coming back means it could not start, or stopped."""
     import ctypes
     from ctypes import wintypes as wt
 
     user32 = ctypes.WinDLL("user32", use_last_error=True)
     kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
 
-    WM_INPUT = 0x00FF
+    WM_INPUT, WM_TIMER = 0x00FF, 0x0113
     RID_INPUT = 0x10000003
     RIM_TYPEMOUSE, RIM_TYPEKEYBOARD = 0, 1
     RIDEV_INPUTSINK = 0x00000100   # receive input even when the game has focus
     RI_KEY_BREAK = 0x01            # key released
     MOUSE_MOVE_ABSOLUTE = 0x01
+    DESKTOP_READOBJECTS = 0x0001
 
     LRESULT = ctypes.c_ssize_t
     WNDPROC = ctypes.WINFUNCTYPE(LRESULT, wt.HWND, wt.UINT, wt.WPARAM, wt.LPARAM)
@@ -203,44 +298,32 @@ def raw_input_thread(hub: Hub) -> None:
     user32.GetRawInputData.restype = wt.UINT
     user32.GetMessageW.argtypes = [ctypes.POINTER(wt.MSG), wt.HWND, wt.UINT, wt.UINT]
     user32.GetMessageW.restype = wt.BOOL
+    user32.SetTimer.argtypes = [wt.HWND, ctypes.c_size_t, wt.UINT, wt.LPVOID]
+    user32.SetTimer.restype = ctypes.c_size_t
+    user32.OpenInputDesktop.argtypes = [wt.DWORD, wt.BOOL, wt.DWORD]
+    user32.OpenInputDesktop.restype = wt.HANDLE
+    user32.CloseDesktop.argtypes = [wt.HANDLE]
     kernel32.GetModuleHandleW.argtypes = [wt.LPCWSTR]
     kernel32.GetModuleHandleW.restype = wt.HMODULE
 
     header_size = ctypes.sizeof(RAWINPUTHEADER)
-    held: set[str] = set()
-    mouse_buttons = {0x0001: ("ml", True), 0x0002: ("ml", False),
-                     0x0004: ("mr", True), 0x0008: ("mr", False),
-                     0x0010: ("mm", True), 0x0020: ("mm", False)}
-
-    def handle_keyboard(kb) -> None:
-        down = not (kb.Flags & RI_KEY_BREAK)
-        if kb.VKey == VK_F8:
-            if down and "f8" not in held:
-                held.add("f8")
-                hub.toggle_hidden()
-            elif not down:
-                held.discard("f8")
-            return
-        name = VK_NAMES.get(kb.VKey)
-        if not name:
-            return  # not shown on the overlay, so it is never sent
-        if down and name in held:
-            return  # Windows repeats held keys, only send the first press
-        if down:
-            held.add(name)
-        else:
-            held.discard(name)
-        if not hub.hidden:
-            hub.emit({"t": "key", "k": name, "d": down})
+    state = InputState(hub)
 
     def handle_mouse(m) -> None:
         if not (m.usFlags & MOUSE_MOVE_ABSOLUTE) and (m.lLastX or m.lLastY):
             hub.add_move(m.lLastX, m.lLastY)
-        flags = m.u.s.usButtonFlags
-        if flags and not hub.hidden:
-            for bit, (btn, down) in mouse_buttons.items():
-                if flags & bit:
-                    hub.emit({"t": "mouse", "b": btn, "d": down})
+        if m.u.s.usButtonFlags:
+            state.mouse(m.u.s.usButtonFlags, ctypes.c_short(m.u.s.usButtonData).value)
+
+    def check_desktop() -> None:
+        """While Windows shows its own secure screen, key releases go there and never reach us."""
+        if not state.held and state.hide_held is None:
+            return
+        desktop = user32.OpenInputDesktop(0, False, DESKTOP_READOBJECTS)
+        if desktop:
+            user32.CloseDesktop(desktop)
+        else:
+            state.release_all()
 
     @WNDPROC
     def wnd_proc(hwnd, msg, wparam, lparam):
@@ -251,9 +334,11 @@ def raw_input_thread(hub: Hub) -> None:
             if user32.GetRawInputData(lparam, RID_INPUT, buf, ctypes.byref(size), header_size) != 0xFFFFFFFF:
                 ri = RAWINPUT.from_buffer_copy(buf)
                 if ri.header.dwType == RIM_TYPEKEYBOARD:
-                    handle_keyboard(ri.data.keyboard)
+                    state.key(ri.data.keyboard.VKey, not ri.data.keyboard.Flags & RI_KEY_BREAK)
                 elif ri.header.dwType == RIM_TYPEMOUSE:
                     handle_mouse(ri.data.mouse)
+        elif msg == WM_TIMER:
+            check_desktop()
         return user32.DefWindowProcW(hwnd, msg, wparam, lparam)
 
     hinst = kernel32.GetModuleHandleW(None)
@@ -275,6 +360,8 @@ def raw_input_thread(hub: Hub) -> None:
     if not user32.RegisterRawInputDevices(devices, 2, ctypes.sizeof(RAWINPUTDEVICE)):
         print(f"Could not register for input (error {ctypes.get_last_error()}).")
         return
+    user32.SetTimer(hwnd, 1, 250, None)
+    hub.set_reader("ok")
 
     msg = wt.MSG()
     while user32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
@@ -299,6 +386,7 @@ def is_trusted(request: web.Request) -> bool:
 
 CHOICES = {
     "corner": {"bottom-left", "bottom-right", "top-left", "top-right"},
+    "hideKey": set(HIDE_KEYS),
 }
 RANGES = {"size": (50, 200), "sensitivity": (0.05, 1.0), "fadeSeconds": (1, 30)}
 
@@ -312,7 +400,7 @@ def validate_setting(key, value):
             all(c in "0123456789abcdefABCDEF" for c in value[1:])
         return value.lower() if ok else None
     if key in CHOICES:
-        return value if value in CHOICES[key] else None
+        return value if isinstance(value, str) and value in CHOICES[key] else None
     if isinstance(DEFAULTS[key], bool):
         return value if isinstance(value, bool) else None
     if key in RANGES and isinstance(value, (int, float)) and not isinstance(value, bool):
@@ -352,7 +440,7 @@ def make_app(hub: Hub) -> web.Application:
         await ws.prepare(request)
         hub.clients.add(ws)
         await ws.send_str(json.dumps({"t": "hello", "settings": hub.settings,
-                                      "hidden": hub.hidden}))
+                                      "hidden": hub.hidden, "reader": hub.reader}))
         try:
             async for msg in ws:
                 if msg.type != WSMsgType.TEXT:
@@ -361,12 +449,14 @@ def make_app(hub: Hub) -> web.Application:
                     data = json.loads(msg.data)
                 except ValueError:
                     continue
+                if not isinstance(data, dict):
+                    continue
                 if data.get("t") == "settings" and isinstance(data.get("settings"), dict):
                     for k, v in data["settings"].items():
                         clean = validate_setting(k, v)
                         if clean is not None:
                             hub.settings[k] = clean
-                    save_settings(hub.settings)
+                    hub.save_soon()
                     await hub.send_all({"t": "settings", "settings": hub.settings})
                 elif data.get("t") == "hide":
                     hub.toggle_hidden()
@@ -382,6 +472,15 @@ def make_app(hub: Hub) -> web.Application:
     return app
 
 
+def already_open() -> bool:
+    """Is it InputGlow that holds the port, or some other program?"""
+    try:
+        with urllib.request.urlopen(f"http://{HOST}:{PORT}/", timeout=2) as page:
+            return b"<title>InputGlow settings</title>" in page.read(4096)
+    except (OSError, ValueError):
+        return False
+
+
 async def main() -> None:
     hub = Hub()
     hub.loop = asyncio.get_running_loop()
@@ -392,15 +491,24 @@ async def main() -> None:
     try:
         await web.TCPSite(runner, HOST, PORT).start()
     except OSError:
-        print(f"Port {PORT} is busy. Is InputGlow already open?")
+        await runner.cleanup()
+        if await asyncio.to_thread(already_open):
+            print("InputGlow is already open. Showing its settings page.")
+            if "--no-browser" not in sys.argv:
+                webbrowser.open(f"http://localhost:{PORT}/")
+            await asyncio.sleep(3)
+        else:
+            print(f"Another program is using port {PORT}, so InputGlow can't start.")
+            print("Close that program, then open InputGlow again.")
+            if sys.stdin and sys.stdin.isatty():
+                await asyncio.to_thread(input, "Press Enter to close. ")
         return
 
     if sys.platform == "win32":
         threading.Thread(target=raw_input_thread, args=(hub,), daemon=True).start()
     else:
         print("Keyboard and mouse reading only works on Windows. Server runs for testing.")
-    asyncio.create_task(hub.pump())
-    asyncio.create_task(hub.flush_mouse())
+        hub.set_reader("unsupported")
 
     overlay_url = f"http://localhost:{PORT}/overlay"
     settings_url = f"http://localhost:{PORT}/"
@@ -412,13 +520,13 @@ async def main() -> None:
     print("  and set the size to 1920 x 1080.")
     print()
     print(f"  Settings:  {settings_url}")
-    print("  Press F8 any time to hide or show the overlay.")
+    print(f"  Press {hub.settings['hideKey']} any time to hide or show the overlay.")
     print("  Close this window to stop.")
     print()
 
     if "--no-browser" not in sys.argv:
         webbrowser.open(settings_url)
-    await asyncio.Event().wait()
+    await asyncio.gather(hub.pump(), hub.flush_mouse())  # runs until the window is closed
 
 
 if __name__ == "__main__":

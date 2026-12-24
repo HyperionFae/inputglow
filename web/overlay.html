@@ -35,6 +35,15 @@ body.preview{background:#141c2a}
 .mb{border-bottom:1px solid rgba(255,255,255,.25)}
 .mb:first-child{border-right:1px solid rgba(255,255,255,.25)}
 .mb.on{background:var(--lc)}
+.mw{position:relative}
+.wh{position:absolute;left:50%;top:5px;width:7px;height:14px;margin-left:-3.5px;border-radius:4px;border:1px solid rgba(255,255,255,.55);background:#0c101c;box-sizing:border-box}
+.wh.on{background:var(--lc);border-color:var(--lc);box-shadow:0 0 7px var(--lc)}
+.sb{position:absolute;left:-4px;width:4px;height:11px;border-radius:3px 0 0 3px;background:rgba(255,255,255,.35)}
+#x2{top:22px}#x1{top:35px}
+.sb.on{background:var(--lc);box-shadow:0 0 7px var(--lc)}
+.ar{position:absolute;left:50%;margin-left:-5px;border:5px solid transparent;opacity:0;transition:opacity .25s}
+#wu{top:26px;border-bottom-color:var(--lc);border-top:0}#wd{top:40px;border-top-color:var(--lc);border-bottom:0}
+.ar.go{opacity:1;transition:none}
 </style>
 </head>
 <body>
@@ -43,7 +52,7 @@ body.preview{background:#141c2a}
     <div class="kb" id="kb"></div>
     <div class="side">
       <div class="kps">KPS<b id="kps">0</b></div>
-      <div class="ms"><div class="mb" id="ml"></div><div class="mb" id="mr"></div></div>
+      <div class="mw"><div class="sb" id="x2"></div><div class="sb" id="x1"></div><div class="ms"><div class="mb" id="ml"></div><div class="mb" id="mr"></div></div><div class="wh" id="mm"></div><div class="ar" id="wu"></div><div class="ar" id="wd"></div></div>
     </div>
     <canvas class="lz" id="lz"></canvas>
   </div>
@@ -54,9 +63,15 @@ if (new URLSearchParams(location.search).has('preview')) document.body.classList
 
 let S = {color:'#2ec5ff', rgb:false, corner:'bottom-left', size:100, laser:true, sensitivity:0.25, fade:true, fadeSeconds:3};
 let hidden = false, lastIn = performance.now(), hue = 0, col = S.color;
-const hits = [];
+const hits = [], held = new Set();  // held = everything that is down right now
 const touch = () => { lastIn = performance.now(); };
 const hit = () => { hits.push(performance.now()); touch(); };
+function light(el, id, down) {
+  if (down && !held.has(id)) hit();
+  down ? held.add(id) : held.delete(id);
+  el.classList.toggle('on', down); touch();
+}
+function allUp() { held.clear(); document.querySelectorAll('.on').forEach(e => e.classList.remove('on')); }
 
 /* ---------- keyboard ---------- */
 const rows = [[["esc","Esc",34],"1","2","3","4","5"],[["tab","Tab",40],"Q","W","E","R","T"],[["caps","Caps",46],"A","S","D","F","G"],[["shift","Shift",56],"Z","X","C","V","B"],[["ctrl","Ctrl",38],["alt","Alt",34],["space","Space",118]]];
@@ -87,10 +102,10 @@ function apply() {
 /* ---------- laser (lives in an invisible box next to the mouse) ---------- */
 const cv = $('lz'), cx = cv.getContext('2d');
 const W = 150, H = 118;
-let x = W / 2, y = H / 2, trail = [];
+let x = W / 2, y = H / 2, trail = [], drawn = '';  // drawn = what the canvas shows while nothing moves
 function sizeLaser() {
   const p = (devicePixelRatio || 1) * (S.size / 100);  // stay sharp when scaled up
-  cv.width = W * p; cv.height = H * p; cx.setTransform(p, 0, 0, p, 0, 0);
+  cv.width = W * p; cv.height = H * p; cx.setTransform(p, 0, 0, p, 0, 0); drawn = '';
 }
 const rgba = (c, a) => { const n = parseInt(c.slice(1), 16); return 'rgba(' + (n >> 16) + ',' + ((n >> 8) & 255) + ',' + (n & 255) + ',' + a + ')'; };
 function hsl2hex(h){const f=n=>{const k=(n+h/30)%12,v=0.5-0.5*Math.max(-1,Math.min(k-3,9-k,1));return Math.round(v*255).toString(16).padStart(2,'0')};return '#'+f(0)+f(8)+f(4)}
@@ -99,19 +114,15 @@ function hsl2hex(h){const f=n=>{const k=(n+h/30)%12,v=0.5-0.5*Math.max(-1,Math.m
 function onMsg(m) {
   switch (m.t) {
     case 'hello':
-      S = Object.assign(S, m.settings); hidden = m.hidden; apply(); break;
+      S = Object.assign(S, m.settings); hidden = m.hidden; allUp(); apply(); break;
     case 'settings': S = Object.assign(S, m.settings); apply(); break;
     case 'hidden':
-      hidden = m.v; document.querySelectorAll('.on').forEach(e => e.classList.remove('on')); apply(); break;
-    case 'key': {
-      const k = keys[m.k]; if (!k) break;
-      if (m.d && !k.classList.contains('on')) hit();
-      k.classList.toggle('on', m.d); touch(); break;
-    }
-    case 'mouse': {
-      const el = m.b === 'ml' ? $('ml') : m.b === 'mr' ? $('mr') : null;
-      if (m.d) hit();
-      if (el) el.classList.toggle('on', m.d); touch(); break;
+      hidden = m.v; allUp(); touch(); apply(); break;
+    case 'key': if (keys[m.k]) light(keys[m.k], m.k, m.d); break;
+    case 'mouse': if (['ml', 'mr', 'mm', 'x1', 'x2'].includes(m.b)) light($(m.b), m.b, m.d); break;
+    case 'wheel': {
+      const el = m.v > 0 ? $('wu') : $('wd'); el.classList.add('go'); touch();
+      clearTimeout(el.off); el.off = setTimeout(() => el.classList.remove('go'), 120); break;
     }
     case 'move':
       x += m.dx * S.sensitivity * 0.25; y += m.dy * S.sensitivity * 0.25;
@@ -122,33 +133,42 @@ function onMsg(m) {
 function connect() {
   const ws = new WebSocket('ws://' + location.host + '/ws');
   ws.onmessage = e => { try { onMsg(JSON.parse(e.data)); } catch (err) { console.error(err); } };
-  ws.onclose = () => setTimeout(connect, 1000);
+  ws.onclose = () => { allUp(); setTimeout(connect, 1000); };  // the app closed: nothing is pressed any more
 }
 connect();
 
-/* ---------- draw loop ---------- */
+/* ---------- draw loop: moves by the clock, so it looks the same at 30 and 60 fps ---------- */
+const TAIL = 560;  // how long the laser's tail stays, in milliseconds
+let last = 0, kps = -1, opacity = -1;
 function loop(t) {
-  if (S.rgb) { hue = (hue + 1.2) % 360; col = hsl2hex(hue); document.body.style.setProperty('--lc', col); }
-  while (hits.length && t - hits[0] > 1000) hits.shift();
-  $('kps').textContent = hits.length;
-  $('ov').style.opacity = (S.fade && t - lastIn > S.fadeSeconds * 1000) ? 0.15 : 1;
-
-  x += (W / 2 - x) * 0.06; y += (H / 2 - y) * 0.06;
-  trail.push([x, y]); if (trail.length > 34) trail.shift();
-  cx.clearRect(0, 0, W, H);
-  if (!hidden && S.laser) {  // the box fades and hides with the keyboard
-    cx.lineCap = 'round';
-    for (let i = 1; i < trail.length; i++) {
-      const a = i / trail.length;
-      cx.strokeStyle = rgba(col, a * a * 0.95); cx.lineWidth = 0.5 + a * 4;
-      cx.beginPath(); cx.moveTo(trail[i-1][0], trail[i-1][1]); cx.lineTo(trail[i][0], trail[i][1]); cx.stroke();
-    }
-    cx.fillStyle = rgba(col, 0.18); cx.beginPath(); cx.arc(x, y, 10, 0, 7); cx.fill();
-    cx.strokeStyle = rgba(col, 0.55); cx.lineWidth = 1; cx.beginPath(); cx.arc(x, y, 10, 0, 7); cx.stroke();
-    cx.fillStyle = '#fff'; cx.beginPath(); cx.arc(x, y, 2.5, 0, 7); cx.fill();
-    cx.strokeStyle = col; cx.lineWidth = 1.5; cx.beginPath(); cx.arc(x, y, 4, 0, 7); cx.stroke();
-  }
   requestAnimationFrame(loop);
+  const steps = Math.min(t - last, 100) / (1000 / 60); last = t;
+  if (held.size) touch();  // still holding a key is not idle
+  while (hits.length && t - hits[0] > 1000) hits.shift();
+  if (hits.length !== kps) $('kps').textContent = kps = hits.length;
+  const o = S.fade && t - lastIn > S.fadeSeconds * 1000 ? 0.15 : 1;
+  if (o !== opacity) $('ov').style.opacity = opacity = o;
+  if (hidden) { trail = []; return; }
+  if (S.rgb) { hue = (hue + 1.2 * steps) % 360; col = hsl2hex(hue); document.body.style.setProperty('--lc', col); }
+  if (!S.laser) return;
+
+  const back = 1 - Math.pow(0.94, steps);
+  x += (W / 2 - x) * back; y += (H / 2 - y) * back;
+  trail.push([x, y, t]); while (t - trail[0][2] > TAIL) trail.shift();
+  const still = trail.every(p => Math.abs(p[0] - W / 2) < 0.3 && Math.abs(p[1] - H / 2) < 0.3);
+  if (still && drawn === col) return;  // nothing to change
+  drawn = still ? col : '';
+  cx.clearRect(0, 0, W, H);
+  cx.lineCap = 'round';
+  for (let i = 1; i < trail.length; i++) {
+    const a = 1 - (t - trail[i][2]) / TAIL;
+    cx.strokeStyle = rgba(col, a * a * 0.95); cx.lineWidth = 0.5 + a * 4;
+    cx.beginPath(); cx.moveTo(trail[i-1][0], trail[i-1][1]); cx.lineTo(trail[i][0], trail[i][1]); cx.stroke();
+  }
+  cx.fillStyle = rgba(col, 0.18); cx.beginPath(); cx.arc(x, y, 10, 0, 7); cx.fill();
+  cx.strokeStyle = rgba(col, 0.55); cx.lineWidth = 1; cx.beginPath(); cx.arc(x, y, 10, 0, 7); cx.stroke();
+  cx.fillStyle = '#fff'; cx.beginPath(); cx.arc(x, y, 2.5, 0, 7); cx.fill();
+  cx.strokeStyle = col; cx.lineWidth = 1.5; cx.beginPath(); cx.arc(x, y, 4, 0, 7); cx.stroke();
 }
 apply();
 requestAnimationFrame(loop);

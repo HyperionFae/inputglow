@@ -1,0 +1,35 @@
+name: Test InputGlow
+
+# Runs on every change and every pull request, also the ones Dependabot opens.
+# If this is red, don't merge: the app would not install or build on Windows.
+on:
+  push:
+    branches: ["main"]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      # Each action is locked to an exact commit (the long code), not a tag that can be moved.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: "3.12"
+
+      - name: Install locked packages
+        run: python -m pip install --require-hashes -r requirements.txt
+
+      - name: Run the tests
+        run: python -m unittest discover -s tests -v
+
+      - name: Build the exe
+        run: python -m PyInstaller --onefile --name InputGlow --add-data "web;web" app.py
+
+      - name: Open the exe and press a key
+        run: python tests/smoke_windows.py dist/InputGlow.exe

@@ -20,6 +20,8 @@ p{margin:0}
 .status{display:flex;gap:8px;flex-wrap:wrap}
 .pill{padding:4px 12px;border-radius:999px;background:var(--panel);border:1px solid var(--line);font-size:14px}
 .pill.ok{border-color:var(--lc)}
+.pill.bad{border-color:#ffb02e;color:#ffcf7d}
+.warn{margin:0 0 20px;padding:12px 16px;border-radius:10px;border:1px solid #ffb02e;background:#2b2413}
 .grid{display:grid;grid-template-columns:1.2fr 1fr;gap:20px}
 @media (max-width:820px){.grid{grid-template-columns:1fr}}
 section{background:var(--panel);border:1px solid var(--line);border-radius:14px;padding:20px}
@@ -57,6 +59,8 @@ input[type=checkbox]{width:20px;height:20px;accent-color:var(--lc)}
       <span class="pill" id="conn">Connecting…</span>
     </div>
   </div>
+
+  <p class="warn" id="warn" role="alert" hidden></p>
 
   <div class="grid">
     <section>
@@ -99,7 +103,9 @@ input[type=checkbox]{width:20px;height:20px;accent-color:var(--lc)}
       <div class="field"><label for="fadeSeconds">Fade after</label>
         <div class="swatches"><input type="range" id="fadeSeconds" min="1" max="30" step="1"><span class="val" id="fadeV"></span></div>
       </div>
+      <div class="field"><label for="hideKey">Hide key</label><select id="hideKey"></select></div>
       <div class="field"><label>Privacy</label><button id="hide">Hide overlay (F8)</button></div>
+      <p class="hint">Keys on the left side of the keyboard show on stream, also when you type a password. Hide the overlay first.</p>
     </section>
   </div>
 </main>
@@ -115,7 +121,7 @@ $('copy').onclick = async () => {
 function fit() { $('frame').style.transform = 'scale(' + $('pv').clientWidth / 1920 + ')'; }
 addEventListener('resize', fit); fit();
 
-let S = {}, ws;
+let S = {}, ws, isHidden = false;
 const colours = ['#2ec5ff', '#3bff6f', '#a34bff', '#ff3b6b', '#ffd23b'];
 colours.forEach(c => {
   const b = document.createElement('button');
@@ -134,36 +140,51 @@ pick.style.cssText = 'width:34px;height:30px;padding:0;border:0;background:none'
 pick.onchange = e => send({color: e.target.value, rgb: false});
 $('sws').appendChild(pick);
 
+const hideKeys = ['F1', 'F2', 'F3', 'F4', 'F5', 'F6', 'F7', 'F8', 'F9', 'F10', 'F11', 'F12', 'Pause', 'Scroll Lock', 'Insert', 'Home', 'End'];
+hideKeys.forEach(k => $('hideKey').add(new Option(k, k)));
+
 function show() {
   document.body.style.setProperty('--lc', S.color);
   [...$('sws').querySelectorAll('.sw')].forEach(b => b.classList.toggle('sel', S.rgb ? b.dataset.c === 'rgb' : b.dataset.c === S.color));
   pick.value = S.color;
-  ['size', 'corner', 'sensitivity', 'fadeSeconds'].forEach(k => $(k).value = S[k]);
+  ['size', 'corner', 'sensitivity', 'fadeSeconds', 'hideKey'].forEach(k => $(k).value = S[k]);
   ['laser', 'fade'].forEach(k => $(k).checked = S[k]);
   $('sizeV').textContent = S.size + '%';
   $('sensV').textContent = Number(S.sensitivity).toFixed(2);
   $('fadeV').textContent = S.fadeSeconds + 's';
+  setHidden(isHidden);
 }
 function send(part) { if (ws && ws.readyState === 1) ws.send(JSON.stringify({t: 'settings', settings: part})); }
 
-['corner'].forEach(k => $(k).onchange = e => send({[k]: e.target.value}));
+['corner', 'hideKey'].forEach(k => $(k).onchange = e => send({[k]: e.target.value}));
 ['laser', 'fade'].forEach(k => $(k).onchange = e => send({[k]: e.target.checked}));
 $('size').oninput = e => send({size: parseInt(e.target.value, 10)});
 $('sensitivity').oninput = e => send({sensitivity: parseFloat(e.target.value)});
 $('fadeSeconds').oninput = e => send({fadeSeconds: parseInt(e.target.value, 10)});
 $('hide').onclick = () => { if (ws && ws.readyState === 1) ws.send(JSON.stringify({t: 'hide'})); };
 
-function setHidden(h) { $('hide').textContent = h ? 'Show overlay (F8)' : 'Hide overlay (F8)'; }
+function setHidden(h) { isHidden = h; $('hide').textContent = (h ? 'Show' : 'Hide') + ' overlay (' + S.hideKey + ')'; }
+
+const PROBLEMS = {
+  failed: ["Can't read your keys", "InputGlow is open, but Windows won't let it read your keys and mouse. Close it and open it again. If that doesn't help, restart your PC."],
+  unsupported: ['Test mode', 'Reading keys and mouse only works on Windows. This page is running for testing.'],
+};
+function setReader(r) {  // is the app really getting your keys?
+  const p = PROBLEMS[r];
+  $('conn').textContent = p ? p[0] : r === 'ok' ? 'Running' : 'Starting…';
+  $('conn').classList.toggle('ok', r === 'ok'); $('conn').classList.toggle('bad', !!p);
+  $('warn').hidden = !p; $('warn').textContent = p ? p[1] : '';
+}
 
 function connect() {
   ws = new WebSocket('ws://' + location.host + '/ws');
-  ws.onopen = () => { $('conn').textContent = 'Running'; $('conn').classList.add('ok'); };
-  ws.onclose = () => { $('conn').textContent = 'InputGlow is closed'; $('conn').classList.remove('ok'); setTimeout(connect, 1000); };
+  ws.onclose = () => { $('conn').textContent = 'InputGlow is closed'; $('conn').classList.remove('ok', 'bad'); $('warn').hidden = true; setTimeout(connect, 1000); };
   ws.onmessage = e => {
     const m = JSON.parse(e.data);
-    if (m.t === 'hello') { S = m.settings; show(); setHidden(m.hidden); }
+    if (m.t === 'hello') { S = m.settings; isHidden = m.hidden; show(); setReader(m.reader); }
     else if (m.t === 'settings') { S = m.settings; show(); }
     else if (m.t === 'hidden') setHidden(m.v);
+    else if (m.t === 'reader') setReader(m.v);
   };
 }
 connect();
